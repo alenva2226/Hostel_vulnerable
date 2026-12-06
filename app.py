@@ -49,6 +49,8 @@ def admin():
     if g.user['role']!='admin': abort(403)
 @app.route('/login',methods=['GET','POST'])
 def login():
+    if os.environ.get('HOSTEL_LOGIN_LAB') == '1':
+        return lab_login()
     error=''
     if request.method=='POST':
         rows=query("SELECT * FROM users WHERE username=?",(request.form.get('username',''),))
