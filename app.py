@@ -4,6 +4,8 @@ import hmac
 import secrets
 from pathlib import Path
 from flask import Flask, request, render_template, redirect, url_for, g, session
+if os.environ.get('RENDER'):
+    raise RuntimeError('This academic security lab is local-only.')
 app = Flask(__name__)
 app.secret_key = os.environ.get('SECRET_KEY') or secrets.token_hex(32)
 app.config.update(SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE='Lax', SESSION_COOKIE_SECURE=bool(os.environ.get('RENDER')))
