@@ -1,7 +1,21 @@
 import sqlite3
+import os
+import hmac
 from pathlib import Path
 from flask import Flask, request, render_template, redirect, url_for, g
 app = Flask(__name__)
+
+@app.before_request
+def restrict_cloud_lab():
+    if not os.environ.get('RENDER'):
+        return None
+    password = os.environ.get('LAB_PASSWORD', '')
+    auth = request.authorization
+    if not password or len(password) < 20:
+        return ('Lab access is not configured', 503)
+    if not auth or auth.type != 'basic' or not hmac.compare_digest((auth.username or '').encode(), b'lab') or not hmac.compare_digest((auth.password or '').encode(), password.encode()):
+        return ('Authentication required', 401, {'WWW-Authenticate': 'Basic realm="Hostel lab"'})
+
 DB = Path(__file__).with_name("hostel.db")
 def db():
     if "db" not in g:
