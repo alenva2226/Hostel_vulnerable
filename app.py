@@ -6,6 +6,30 @@ if os.environ.get("RENDER"):
     raise RuntimeError("Local academic lab only")
 app = Flask(__name__)
 app.secret_key = secrets.token_hex(32)
+app.config.update(MAX_CONTENT_LENGTH=64 * 1024, MAX_FORM_MEMORY_SIZE=64 * 1024)
+
+@app.context_processor
+def csrf_context():
+    def csrf_token():
+        if not session.get('csrf_token'):
+            session['csrf_token'] = secrets.token_hex(32)
+        return session['csrf_token']
+    return dict(csrf_token=csrf_token)
+
+@app.after_request
+def security_headers(response):
+    response.headers['Content-Security-Policy'] = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
+    response.headers['X-Frame-Options'] = 'DENY'
+    return response
+
+def bounded_int(value, minimum=0, maximum=2147483647):
+    if not isinstance(value, str) or not 1 <= len(value) <= 10 or not value.isascii() or not value.isdecimal():
+        abort(400, description='Invalid numeric input')
+    number = int(value)
+    if not minimum <= number <= maximum:
+        abort(400, description='Numeric input out of range')
+    return number
+
 DB = Path(__file__).with_name("hostel_portal.db")
 def db():
     if "db" not in g:
@@ -38,6 +62,11 @@ with app.app_context():
 def guard():
     if request.remote_addr not in ('127.0.0.1','::1'):
         abort(403)
+    if request.method in ('POST', 'PUT', 'PATCH', 'DELETE'):
+        expected = session.get('csrf_token', '')
+        supplied = request.form.get('csrf_token', '')
+        if not expected or not supplied.isascii() or not secrets.compare_digest(expected, supplied):
+            abort(403, description='Invalid or missing CSRF token')
     if request.endpoint in ('login','static','lab_login'): return
     if not session.get('uid'): return redirect('/login')
     rows=query("SELECT * FROM users WHERE id=?",(session['uid'],))
@@ -82,13 +111,13 @@ def home():
 def add():
     admin()
     f=request.form
-    write("INSERT INTO users(username,password,role,name,room,fee,email) VALUES (?,?,'student',?,?,?,?)",(f['username'],generate_password_hash(f['password']),f['name'],f['room'],max(0,int(f['fee'])),f['email']))
+    write("INSERT INTO users(username,password,role,name,room,fee,email) VALUES (?,?,'student',?,?,?,?)",(f['username'],generate_password_hash(f['password']),f['name'],f['room'],bounded_int(f.get('fee')),f['email']))
     return redirect('/#students')
 @app.post('/students/<int:i>/edit')
 def edit(i):
     admin()
     f=request.form
-    write("UPDATE users SET name=?,room=?,fee=? WHERE id=? AND role='student'",(f['name'],f['room'],max(0,int(f['fee'])),i))
+    write("UPDATE users SET name=?,room=?,fee=? WHERE id=? AND role='student'",(f['name'],f['room'],bounded_int(f.get('fee')),i))
     return redirect('/#students')
 @app.post('/profile')
 def profile():
@@ -110,8 +139,8 @@ def status(i):
 @app.post('/payments')
 def payment():
     admin()
-    i=int(request.form['student'])
-    amount=int(request.form['amount'])
+    i=bounded_int(request.form.get('student'), minimum=1)
+    amount=bounded_int(request.form.get('amount'), minimum=1)
     if amount<=0: abort(400)
     row=query("SELECT fee FROM users WHERE id=? AND role='student'",(i,))
     if not row or amount>row[0]['fee']: abort(400)
