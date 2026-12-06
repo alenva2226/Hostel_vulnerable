@@ -1,20 +1,38 @@
 import sqlite3
 import os
 import hmac
+import secrets
 from pathlib import Path
-from flask import Flask, request, render_template, redirect, url_for, g
+from flask import Flask, request, render_template, redirect, url_for, g, session
 app = Flask(__name__)
+app.secret_key = os.environ.get('SECRET_KEY') or secrets.token_hex(32)
+app.config.update(SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE='Lax', SESSION_COOKIE_SECURE=bool(os.environ.get('RENDER')))
 
 @app.before_request
-def restrict_cloud_lab():
-    if not os.environ.get('RENDER'):
+def restrict_lab():
+    if request.endpoint in ('login', 'static'):
         return None
-    password = os.environ.get('LAB_PASSWORD', '')
-    auth = request.authorization
-    if not password or len(password) < 20:
-        return ('Lab access is not configured', 503)
-    if not auth or auth.type != 'basic' or not hmac.compare_digest((auth.username or '').encode(), b'lab') or not hmac.compare_digest((auth.password or '').encode(), password.encode()):
-        return ('Authentication required', 401, {'WWW-Authenticate': 'Basic realm="Hostel lab"'})
+    if not session.get('lab_authenticated'):
+        return redirect(url_for('login'))
+
+@app.route('/login', methods=['GET', 'POST'])
+def login():
+    cloud = bool(os.environ.get('RENDER'))
+    password = os.environ.get('LAB_PASSWORD', '') if cloud else os.environ.get('LAB_PASSWORD', 'local-demo')
+    configured = not cloud or len(password) >= 20
+    error = ''
+    if request.method == 'POST':
+        if configured and hmac.compare_digest(request.form.get('username','').encode(), b'lab') and hmac.compare_digest(request.form.get('password','').encode(), password.encode()):
+            session.clear()
+            session['lab_authenticated'] = True
+            return redirect(url_for('home'))
+        error = 'Invalid credentials.' if configured else 'Administrator setup required.'
+    return render_template('login.html', error=error, configured=configured)
+
+@app.post('/logout')
+def logout():
+    session.clear()
+    return redirect(url_for('login'))
 
 DB = Path(__file__).with_name("hostel.db")
 def db():
