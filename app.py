@@ -38,7 +38,7 @@ with app.app_context():
 def guard():
     if request.remote_addr not in ('127.0.0.1','::1'):
         abort(403)
-    if request.endpoint in ('login','static'): return
+    if request.endpoint in ('login','static','lab_login'): return
     if not session.get('uid'): return redirect('/login')
     rows=query("SELECT * FROM users WHERE id=?",(session['uid'],))
     if not rows:
@@ -122,5 +122,23 @@ def notice():
     admin()
     write("INSERT INTO notices(message) VALUES (?)",(request.form['message'],))
     return redirect('/#notices')
+
+@app.route('/lab/login', methods=['GET','POST'])
+def lab_login():
+    result = ''
+    if request.method == 'POST':
+        # Independent in-memory fixture; no application credentials or sessions.
+        with sqlite3.connect(':memory:') as fixture:
+            fixture.execute('CREATE TABLE demo_accounts(username TEXT, password TEXT)')
+            fixture.execute('INSERT INTO demo_accounts VALUES (?,?)', ('demo', 'fictional-password'))
+            username = request.form.get('username','')
+            password = request.form.get('password','')
+            try:
+                rows = fixture.execute("SELECT username FROM demo_accounts WHERE username = '" + username + "' AND password = '" + password + "'").fetchall()
+                result = 'Mock authentication accepted' if rows else 'Mock authentication rejected'
+            except sqlite3.Error:
+                result = 'Mock query rejected by database'
+    return render_template('lab_login.html', result=result)
+
 if __name__=='__main__':
     app.run(host='127.0.0.1',port=5000)
