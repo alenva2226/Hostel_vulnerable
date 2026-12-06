@@ -1,79 +1,126 @@
-import sqlite3
-import os
-import hmac
-import secrets
+import os, sqlite3, secrets
 from pathlib import Path
-from flask import Flask, request, render_template, redirect, url_for, g, session
-if os.environ.get('RENDER'):
-    raise RuntimeError('This academic security lab is local-only.')
+from flask import Flask, g, session, request, redirect, render_template, abort
+from werkzeug.security import generate_password_hash, check_password_hash
+if os.environ.get("RENDER"):
+    raise RuntimeError("Local academic lab only")
 app = Flask(__name__)
-app.secret_key = os.environ.get('SECRET_KEY') or secrets.token_hex(32)
-app.config.update(SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE='Lax', SESSION_COOKIE_SECURE=bool(os.environ.get('RENDER')))
-
-@app.before_request
-def restrict_lab():
-    if request.endpoint in ('login', 'static'):
-        return None
-    if not session.get('lab_authenticated'):
-        return redirect(url_for('login'))
-
-@app.route('/login', methods=['GET', 'POST'])
-def login():
-    cloud = bool(os.environ.get('RENDER'))
-    password = os.environ.get('LAB_PASSWORD', '') if cloud else os.environ.get('LAB_PASSWORD', 'local-demo')
-    configured = not cloud or len(password) >= 20
-    error = ''
-    if request.method == 'POST':
-        if configured and hmac.compare_digest(request.form.get('username','').encode(), b'lab') and hmac.compare_digest(request.form.get('password','').encode(), password.encode()):
-            session.clear()
-            session['lab_authenticated'] = True
-            return redirect(url_for('home'))
-        error = 'Invalid credentials.' if configured else 'Administrator setup required.'
-    return render_template('login.html', error=error, configured=configured)
-
-@app.post('/logout')
-def logout():
-    session.clear()
-    return redirect(url_for('login'))
-
-DB = Path(__file__).with_name("hostel.db")
+app.secret_key = secrets.token_hex(32)
+DB = Path(__file__).with_name("hostel_portal.db")
 def db():
     if "db" not in g:
         g.db = sqlite3.connect(DB)
         g.db.row_factory = sqlite3.Row
     return g.db
 @app.teardown_appcontext
-def close(error):
+def close(e):
     if "db" in g: g.db.close()
-def init():
+def query(sql, args=()):
+    return db().execute(sql,args).fetchall()
+def write(sql,args=()):
+    db().execute(sql,args)
+    db().commit()
+with app.app_context():
     db().executescript("""
-    CREATE TABLE IF NOT EXISTS students(id INTEGER PRIMARY KEY, name TEXT, room TEXT, fee INTEGER);
-    CREATE TABLE IF NOT EXISTS complaints(id INTEGER PRIMARY KEY, message TEXT);
+    CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, username TEXT UNIQUE, password TEXT, role TEXT, name TEXT, room TEXT, fee INTEGER, email TEXT);
     CREATE TABLE IF NOT EXISTS rooms(id TEXT PRIMARY KEY, capacity INTEGER);
+    CREATE TABLE IF NOT EXISTS requests(id INTEGER PRIMARY KEY, student INTEGER, kind TEXT, message TEXT, status TEXT DEFAULT 'Pending');
+    CREATE TABLE IF NOT EXISTS notices(id INTEGER PRIMARY KEY, message TEXT);
+    CREATE TABLE IF NOT EXISTS payments(id INTEGER PRIMARY KEY, student INTEGER, amount INTEGER, created TEXT DEFAULT CURRENT_TIMESTAMP);
     INSERT OR IGNORE INTO rooms VALUES ('A101',2),('A102',3),('B201',2);
-    INSERT OR IGNORE INTO students VALUES (1,'Demo Student A','A101',1200),(2,'Demo Student B','A102',0),(3,'Demo Student C','B201',500);
     """)
+    for i,u,role,n,room,fee in [(1,'admin','admin','Residence Administrator','',0),(2,'student1','student','Arun Kumar','A101',1200),(3,'student2','student','Meera Nair','A102',500),(4,'student3','student','Dev Thomas','B201',0)]:
+        db().execute("INSERT OR IGNORE INTO users VALUES (?,?,?,?,?,?,?,?)",(i,u,generate_password_hash('demo1234'),role,n,room,fee,u+'@example.test'))
+    if not query("SELECT id FROM notices"):
+        db().execute("INSERT INTO notices(message) VALUES (?)",("Welcome to Hostel Hub. Quiet hours begin at 10 PM.",))
     db().commit()
-with app.app_context(): init()
-@app.route("/")
+@app.before_request
+def guard():
+    if request.remote_addr not in ('127.0.0.1','::1'):
+        abort(403)
+    if request.endpoint in ('login','static'): return
+    if not session.get('uid'): return redirect('/login')
+    rows=query("SELECT * FROM users WHERE id=?",(session['uid'],))
+    if not rows:
+        session.clear()
+        return redirect('/login')
+    g.user=rows[0]
+def admin():
+    if g.user['role']!='admin': abort(403)
+@app.route('/login',methods=['GET','POST'])
+def login():
+    error=''
+    if request.method=='POST':
+        rows=query("SELECT * FROM users WHERE username=?",(request.form.get('username',''),))
+        if rows and check_password_hash(rows[0]['password'],request.form.get('password','')):
+            session.clear()
+            session['uid']=rows[0]['id']
+            return redirect('/')
+        error='Invalid credentials'
+    return render_template('login.html',configured=True,error=error)
+@app.post('/logout')
+def logout():
+    session.clear()
+    return redirect('/login')
+@app.get('/')
 def home():
-    q = request.args.get("q","")
-    # Deliberately unsafe SQL for isolated educational testing only.
-    try:
-        students = db().execute("SELECT * FROM students WHERE name LIKE '%" + q + "%'").fetchall()
-        error = ""
-    except sqlite3.Error as exc:
-        students, error = [], str(exc)
-    return render_template("index.html", students=students, q=q, error=error, rooms=db().execute("SELECT * FROM rooms").fetchall(), complaints=db().execute("SELECT * FROM complaints").fetchall())
-@app.post("/students")
+    is_admin=g.user['role']=='admin'
+    q=request.args.get('q','')
+    error=''
+    students=[]
+    if is_admin:
+        try:
+            # Existing intentional SQL injection exercise, local lab only.
+            students=query("SELECT id,name,room,fee,email FROM users WHERE role='student' AND name LIKE '%"+q+"%'")
+        except sqlite3.Error as e: error=str(e)
+    args=() if is_admin else (g.user['id'],)
+    where='' if is_admin else ' WHERE student=?'
+    return render_template('portal.html',user=g.user,students=students,q=q,error=error,rooms=query("SELECT rooms.*, (SELECT count(*) FROM users WHERE users.room=rooms.id) AS occupied FROM rooms"),requests=query("SELECT requests.*, users.name FROM requests JOIN users ON users.id=requests.student"+where+" ORDER BY requests.id DESC",args),payments=query("SELECT payments.*,users.name FROM payments JOIN users ON users.id=payments.student"+where+" ORDER BY payments.id DESC",args),notices=query("SELECT * FROM notices ORDER BY id DESC"))
+@app.post('/students')
 def add():
-    db().execute("INSERT INTO students(name,room,fee) VALUES (?,?,?)",(request.form["name"],request.form["room"],int(request.form["fee"])))
+    admin()
+    f=request.form
+    write("INSERT INTO users(username,password,role,name,room,fee,email) VALUES (?,?,'student',?,?,?,?)",(f['username'],generate_password_hash(f['password']),f['name'],f['room'],max(0,int(f['fee'])),f['email']))
+    return redirect('/#students')
+@app.post('/students/<int:i>/edit')
+def edit(i):
+    admin()
+    f=request.form
+    write("UPDATE users SET name=?,room=?,fee=? WHERE id=? AND role='student'",(f['name'],f['room'],max(0,int(f['fee'])),i))
+    return redirect('/#students')
+@app.post('/profile')
+def profile():
+    write("UPDATE users SET email=? WHERE id=?",(request.form['email'],g.user['id']))
+    return redirect('/#profile')
+@app.post('/requests')
+def submit():
+    kind=request.form['kind']
+    if kind not in ('Complaint','Leave'): abort(400)
+    write("INSERT INTO requests(student,kind,message) VALUES (?,?,?)",(g.user['id'],kind,request.form['message']))
+    return redirect('/#requests')
+@app.post('/requests/<int:i>/status')
+def status(i):
+    admin()
+    value=request.form['status']
+    if value not in ('Approved','Rejected','Resolved','Pending'): abort(400)
+    write("UPDATE requests SET status=? WHERE id=?",(value,i))
+    return redirect('/#requests')
+@app.post('/payments')
+def payment():
+    admin()
+    i=int(request.form['student'])
+    amount=int(request.form['amount'])
+    if amount<=0: abort(400)
+    row=query("SELECT fee FROM users WHERE id=? AND role='student'",(i,))
+    if not row or amount>row[0]['fee']: abort(400)
+    db().execute("INSERT INTO payments(student,amount) VALUES (?,?)",(i,amount))
+    db().execute("UPDATE users SET fee=fee-? WHERE id=?",(amount,i))
     db().commit()
-    return redirect(url_for("home"))
-@app.post("/complaints")
-def complaint():
-    db().execute("INSERT INTO complaints(message) VALUES (?)",(request.form["message"],))
-    db().commit()
-    return redirect(url_for("home"))
-if __name__ == "__main__":
-    app.run(host="127.0.0.1",port=5000)
+    return redirect('/#fees')
+@app.post('/notices')
+def notice():
+    admin()
+    write("INSERT INTO notices(message) VALUES (?)",(request.form['message'],))
+    return redirect('/#notices')
+if __name__=='__main__':
+    app.run(host='127.0.0.1',port=5000)
