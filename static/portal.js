@@ -1,0 +1,1 @@
+function highlight(){document.querySelectorAll('aside a').forEach(a=>a.classList.toggle('active',a.hash===(location.hash||'#overview')))}window.addEventListener('hashchange',highlight);highlight();
